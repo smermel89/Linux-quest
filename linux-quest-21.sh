@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  LINUX QUEST — Terminal Survival Guide                   BUILD proto-20
+#  LINUX QUEST — Terminal Survival Guide                   BUILD proto-21
 # -----------------------------------------------------------------------------
 #  Progressive terminal training sandbox featuring screen clearing support,
 #  Linux onboarding intro, graduated memory mode, and theme customization.
@@ -37,6 +37,11 @@
 #                       first, refused while web access is open)
 #    quest backup       back up everyone now ("quest close" also does this)
 #    quest restore      put progress back from a backup
+#  SAFETY: a long random room code; too many wrong codes (from everyone put
+#  together, so reloading doesn't help) pauses new players for a few minutes;
+#  the tunnel has its own powerless account; and neither the game nor the
+#  tunnel can reach the home network. If that block can't be put in place,
+#  web access refuses to open.
 #  Until setup has run, there is no "quest" command yet: use this file's name
 #  instead, e.g.  ./linux-quest18.sh setup   or   ./linux-quest18.sh help
 #  Web players are saved in /home/quest (the "quest" account the game runs as).
@@ -57,7 +62,7 @@ SECURE_DIR="secure"
 # =============================================================================
 #  GLOBAL VARIABLES & COLOR PALETTE
 # =============================================================================
-BUILD="proto-20"
+BUILD="proto-21"
 BASE_SAVE_DIR="${HOME}/.linux-quest"
 BASE_SANDBOX="${HOME}/.linux-quest-sandbox"
 BACKUP_DIR="${HOME}/.linux-quest-backups"
@@ -72,6 +77,11 @@ LQ_ETC="$LQ_PREFIX/etc/linux-quest"            # room code, tunnel token, limits
 LQ_BIN="$LQ_PREFIX/usr/local/bin"              # the "quest" command
 LQ_UNITS="$LQ_PREFIX/etc/systemd/system"
 LQ_USER=quest                                  # the account web games run as
+LQ_TUNNEL_USER=quest-tunnel                     # the account the Cloudflare tunnel runs as
+LQ_NFT="$LQ_LIB/firewall.nft"                  # keeps both accounts out of the home network
+LQ_GATE="$LQ_PREFIX/home/$LQ_USER/.linux-quest-gate"   # times of recent wrong room codes
+GATE_MAX=60                                    # this many wrong codes, from everyone together...
+GATE_WINDOW=600                                # ...within this many seconds pauses new players
 LQ_PORT=7682                                   # web terminal port (CTF uses 7681)
 DEFAULT_OPEN_MINUTES=120                       # quest open closes itself after this
 MAX_WEB_VISITORS=80                            # browser tabs at once (test tunnel: never above 80)
@@ -1247,14 +1257,78 @@ Linux Quest web access ($BUILD). Run as root.
 EOF
 }
 
-LQ_WORDS=(amber bold brave calm clever cosmic crisp eager fuzzy gentle happy jolly lucky mighty quick quiet rapid shiny silver sunny swift tidy witty zesty)
-LQ_NOUNS=(badger comet falcon fox gecko koala lynx moose narwhal otter owl panda pebble penguin rocket tiger turtle walrus whale yak)
+# Room codes look like sunny-brave-otter-4821: over 2 billion possibilities, so
+# it doesn't matter that these lists are public.
+LQ_WORDS=(amber bold brave breezy bright bubbly calm cheery clever cosmic cozy crisp curly daring dizzy eager
+  early fancy fluffy frosty funny fuzzy gentle giant glad golden grand happy helpful icy jazzy jolly
+  kind lively loud lucky lunar magic merry mighty minty neat nimble noble orange peppy plucky polite
+  proud purple quick quiet rapid royal shiny silly silver snowy solar speedy sunny swift tidy witty)
+LQ_NOUNS=(acorn anchor apple badger banana beaver bridge camel candle castle cloud comet cookie cricket dolphin dragon
+  eagle falcon forest fox garden gecko guitar hammer island jaguar kettle kitten koala ladder lemon lion
+  lizard lynx magnet mango meadow moose muffin narwhal ocean otter owl panda parrot pebble pencil penguin
+  planet pocket puffin rabbit river robot rocket spider tiger tulip turtle violin walrus whale window yak)
+
+rand_below() {   # rand_below N -> REPLY = 0..N-1, from the system's secure random source
+  REPLY=$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d '[:space:]')
+  [[ $REPLY =~ ^[0-9]+$ ]] || return 1
+  REPLY=$(( REPLY % $1 ))
+}
+
 new_roomcode() {
-  local code="${LQ_WORDS[RANDOM % ${#LQ_WORDS[@]}]}-${LQ_NOUNS[RANDOM % ${#LQ_NOUNS[@]}]}-$(( RANDOM % 90 + 10 ))"
+  local code=""
+  rand_below ${#LQ_WORDS[@]} && code="${LQ_WORDS[REPLY]}" \
+    && rand_below ${#LQ_WORDS[@]} && code+="-${LQ_WORDS[REPLY]}" \
+    && rand_below ${#LQ_NOUNS[@]} && code+="-${LQ_NOUNS[REPLY]}" \
+    && rand_below 9000 && code+="-$(( REPLY + 1000 ))" \
+    || { echo "Could not make a random room code. The old one (if any) still works." >&2; return 1; }
   install -d -m 750 -g "$LQ_USER" "$LQ_ETC" 2>/dev/null || install -d -m 750 "$LQ_ETC"
-  printf '%s\n' "$code" > "$LQ_ETC/roomcode"
+  printf '%s\n' "$code" > "$LQ_ETC/roomcode" || return 1
   chgrp "$LQ_USER" "$LQ_ETC/roomcode" 2>/dev/null; chmod 640 "$LQ_ETC/roomcode"
+  rm -f "$LQ_GATE"               # a new code also ends a pause
   echo "Room code: $code"
+}
+
+# Keep the game and the tunnel out of the home network. The rules go by
+# account, so nothing else on this machine is affected, and they live in a
+# table of their own, so other firewall rules stay as they are.
+write_firewall() {
+  cat > "$LQ_NFT" <<EOF
+# Written by "quest setup". Changes here are lost the next time it runs.
+table inet linux_quest
+delete table inet linux_quest
+table inet linux_quest {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skuid "$LQ_USER" jump game
+    meta skuid "$LQ_TUNNEL_USER" jump tunnel
+  }
+  # The game: may only answer the tunnel on this machine. Nothing else.
+  chain game {
+    oifname "lo" tcp sport $LQ_PORT tcp flags & (syn | ack) != syn accept
+    counter reject
+  }
+  # The tunnel: the game, name lookups, and Cloudflare. No private addresses.
+  # (IPv6 is refused because home devices can have public IPv6 addresses.)
+  chain tunnel {
+    oifname "lo" tcp dport $LQ_PORT accept
+    meta l4proto { tcp, udp } th dport 53 accept
+    meta nfproto ipv6 counter reject
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } counter reject
+    tcp dport { 443, 7844 } accept
+    udp dport 7844 accept
+    counter reject
+  }
+}
+EOF
+}
+
+firewall_active() { nft list table inet linux_quest 2>/dev/null | grep -q 'jump tunnel'; }
+
+firewall_on() {
+  [[ -s $LQ_NFT ]] || { echo "Run  $(q_cmd) setup  first." >&2; return 1; }
+  nft -f "$LQ_NFT" && firewall_active && return 0
+  echo "Could not block the game from your home network, so web access won't open." >&2
+  return 1
 }
 
 cloudflared_ok() {   # installed and at least 2026.10.2 (older ones trust revoked certificates)
@@ -1290,12 +1364,17 @@ admin_setup() {
   need_root setup
   local self; self=$(readlink -f "$0")
   if command -v apt-get >/dev/null; then
-    LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates >/dev/null 2>&1 || true
+    LC_ALL=C.UTF-8 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates nftables >/dev/null 2>&1 || true
   fi
   # The account web games run as: no password, no login shell.
   if ! id "$LQ_USER" >/dev/null 2>&1; then
     useradd --system --create-home --home-dir "$LQ_PREFIX/home/$LQ_USER" --shell /usr/sbin/nologin "$LQ_USER" \
       || { echo "Could not create the '$LQ_USER' account." >&2; return 1; }
+  fi
+  # The tunnel's own account: no home folder, and it can't read the game's files.
+  if ! id "$LQ_TUNNEL_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$LQ_TUNNEL_USER" \
+      || { echo "Could not create the '$LQ_TUNNEL_USER' account." >&2; return 1; }
   fi
   install -d -m 755 "$LQ_LIB" "$LQ_BIN" "$LQ_UNITS"
   [[ $self == "$(readlink -f "$LQ_LIB/linux-quest.sh" 2>/dev/null)" ]] || install -m 755 "$self" "$LQ_LIB/linux-quest.sh"
@@ -1304,7 +1383,12 @@ admin_setup() {
   # Then also put a link where every shell looks, so "quest" just works.
   if [[ -z $LQ_PREFIX && ":$PATH:" != *":$LQ_BIN:"* ]]; then ln -sf "$LQ_BIN/quest" /usr/bin/quest; fi
   install -d -m 750 -g "$LQ_USER" "$LQ_ETC"
-  [[ -s $LQ_ETC/roomcode ]] || new_roomcode >/dev/null
+  # Codes from build 20 and older (like happy-otter-42) were easy to guess.
+  if grep -qxE '[a-z]+-[a-z]+-[0-9]{2}' "$LQ_ETC/roomcode" 2>/dev/null; then
+    new_roomcode >/dev/null || return 1
+    echo "Your old room code was easy to guess, so it was replaced. The new one is below."
+  fi
+  [[ -s $LQ_ETC/roomcode ]] || new_roomcode >/dev/null || return 1
   [[ -s $LQ_ETC/maxweb ]] || echo "$MAX_WEB_VISITORS" > "$LQ_ETC/maxweb"
   install_ttyd || return 1
   install_cloudflared || return 1
@@ -1320,9 +1404,9 @@ exec $LQ_BIN/ttyd -i lo -p $LQ_PORT -W -m "\$max" -P 30 -t fontSize=18 -t titleF
   bash $LQ_LIB/linux-quest.sh --web
 EOF
   # start-tunnel.sh: your own domain if a token is saved, else a free test tunnel.
+  # systemd reads the token and passes it on, so the token file stays root-only.
   cat > "$LQ_LIB/start-tunnel.sh" <<EOF
 #!/bin/bash
-[ -r $LQ_ETC/tunnel.env ] && . $LQ_ETC/tunnel.env
 if [ -n "\${TUNNEL_TOKEN:-}" ]; then
   export TUNNEL_TOKEN
   exec cloudflared tunnel --no-autoupdate run
@@ -1331,12 +1415,24 @@ else
 fi
 EOF
   chmod 755 "$LQ_LIB/start-web.sh" "$LQ_LIB/start-tunnel.sh"
+  write_firewall
+  # Both services need the firewall: if it can't load, they don't start.
+  cat > "$LQ_UNITS/quest-firewall.service" <<EOF
+[Unit]
+Description=Keep Linux Quest out of the home network
+After=nftables.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$(command -v nft || echo /usr/sbin/nft) -f $LQ_NFT
+EOF
   # Not enabled by setup: nothing starts at boot unless "quest open forever"
   # enables them ("quest close" disables them again).
   cat > "$LQ_UNITS/quest-web.service" <<EOF
 [Unit]
 Description=Linux Quest web terminal
-After=network.target
+After=network.target quest-firewall.service
+Requires=quest-firewall.service
 [Service]
 User=$LQ_USER
 Group=$LQ_USER
@@ -1344,6 +1440,10 @@ Environment=HOME=$LQ_PREFIX/home/$LQ_USER
 WorkingDirectory=$LQ_PREFIX/home/$LQ_USER
 ExecStart=$LQ_LIB/start-web.sh
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target
@@ -1351,17 +1451,32 @@ EOF
   cat > "$LQ_UNITS/quest-tunnel.service" <<EOF
 [Unit]
 Description=Linux Quest Cloudflare tunnel
-After=network-online.target quest-web.service
+After=network-online.target quest-web.service quest-firewall.service
+Requires=quest-firewall.service
 [Service]
+User=$LQ_TUNNEL_USER
+Group=$LQ_TUNNEL_USER
+EnvironmentFile=-$LQ_ETC/tunnel.env
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 ExecStart=$LQ_LIB/start-tunnel.sh
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  if systemctl is-active --quiet quest-web; then
-    echo "Web access is open: restarting the web terminal to use this version (kids reload)."
-    systemctl restart quest-web
+  if ! firewall_on; then
+    systemctl stop quest-tunnel quest-web 2>/dev/null
+    echo "Setup did not finish, and web access is closed." >&2
+    return 1
+  fi
+  if systemctl is-active --quiet quest-web || systemctl is-active --quiet quest-tunnel; then
+    echo "Web access is open: restarting it to use this version (kids reload)."
+    [[ -s $LQ_ETC/tunnel.env ]] || echo "The free test address changes too: run  quest status  in 10 seconds."
+    systemctl restart quest-web quest-tunnel || { echo "It did not restart. Look at:  journalctl -u quest-web -u quest-tunnel" >&2; return 1; }
   fi
   echo "Linux Quest $BUILD is set up. Room code: $(cat "$LQ_ETC/roomcode")"
   echo "Next:  quest open        (free test address)   or first  quest tunnel  (your own domain)"
@@ -1387,6 +1502,11 @@ admin_status() {
   echo "Tunnel       : $(systemctl is-active quest-tunnel 2>/dev/null || true)   ($([[ -s $LQ_ETC/tunnel.env ]] && echo "your own domain" || echo "free test address"))"
   echo "Address      : ${u:-(not available: closed, or still starting)}"
   echo "Room code    : $(cat "$LQ_ETC/roomcode" 2>/dev/null || echo '(none yet: run quest setup)')"
+  echo "Home network : $(if (( EUID != 0 )); then echo "(run as root to check)"; elif firewall_active; then echo "blocked for the game and the tunnel"; else echo "NOT BLOCKED. Run:  $(q_cmd) setup"; fi)"
+  if (( EUID == 0 )); then
+    n=$(gate_count)
+    echo "Wrong codes  : $n in the last $(( GATE_WINDOW / 60 )) minutes$( (( n >= GATE_MAX )) && echo "  (NEW PLAYERS ARE PAUSED;  $(q_cmd) roomcode  lets them in again)")"
+  fi
   # Count the games (each starts with "bash"), not the web terminal itself.
   n=$(pgrep -u "$LQ_USER" -fc '^bash .*linux-quest\.sh --web' 2>/dev/null || true)
   echo "Players now  : ${n:-0}"
@@ -1437,6 +1557,7 @@ admin_open() {
     [[ $mins =~ ^[0-9]+$ ]] && (( mins >= 1 && mins <= 480 )) || { echo "Minutes must be a whole number from 1 to 480, or the word forever."; return 1; }
   fi
   [[ -f $LQ_UNITS/quest-web.service ]] || { echo "Run  $(q_cmd) setup  first."; return 1; }
+  firewall_on || return 1
   # Already open and asked for "forever": just drop the time limit. Nobody is disconnected.
   if (( forever )) && systemctl is-active --quiet quest-web && systemctl is-active --quiet quest-tunnel; then
     cancel_close; set_forever
@@ -1444,12 +1565,12 @@ admin_open() {
     admin_status
     return
   fi
-  [[ -s $LQ_ETC/roomcode ]] || new_roomcode >/dev/null
+  [[ -s $LQ_ETC/roomcode ]] || new_roomcode >/dev/null || return 1
   max=$(cat "$LQ_ETC/maxweb" 2>/dev/null); [[ $max =~ ^[0-9]+$ ]] || max=80
   [[ -s $LQ_ETC/tunnel.env ]] || (( max <= 80 )) || max=80   # test tunnels stay at 80
   echo "$max" > "$LQ_ETC/maxweb.now"; chmod 644 "$LQ_ETC/maxweb.now"
-  systemctl restart quest-web
-  systemctl restart quest-tunnel
+  systemctl restart quest-web && systemctl restart quest-tunnel \
+    || { systemctl stop quest-tunnel quest-web 2>/dev/null; echo "It did not start, so web access is closed. Look at:  journalctl -u quest-web -u quest-tunnel" >&2; return 1; }
   if (( forever )); then cancel_close; set_forever
   else unset_forever; schedule_close $(( mins * 60 )); fi
   echo "Opening... (takes about 10 seconds)"; sleep "${LQ_OPEN_WAIT:-10}"
@@ -1536,6 +1657,33 @@ admin_cmd() {
   esac
 }
 
+# Wrong room codes are counted for everyone together, in a file, so reloading
+# the page or opening more tabs doesn't give anyone extra tries.
+gate_recent() {   # -> RECENT = times of the wrong codes inside the window
+  local now t; now=$(date +%s); RECENT=()
+  while read -r t; do
+    [[ $t =~ ^[1-9][0-9]{0,11}$ ]] && (( t <= now && now - t < GATE_WINDOW )) && RECENT+=("$t")
+  done 2>/dev/null < "$LQ_GATE"
+  return 0
+}
+gate_count() { local RECENT=(); [[ -f $LQ_GATE ]] && gate_recent; echo "${#RECENT[@]}"; }
+
+# gate_try GUESS CODE -> 0 right, 1 wrong, 2 paused (nothing is checked then, so
+# a right code is refused too). One at a time, and any problem counts as paused.
+gate_try() {
+  local fd rc RECENT=()
+  { exec {fd}>>"$LQ_GATE"; } 2>/dev/null || return 2
+  flock -w 10 "$fd" || { exec {fd}>&-; return 2; }
+  gate_recent
+  if (( ${#RECENT[@]} >= GATE_MAX )); then rc=2
+  else
+    if [[ $1 == "$2" ]]; then rc=0; else rc=1; RECENT+=("$(date +%s)"); fi
+    printf '%s\n' "${RECENT[@]}" 2>/dev/null > "$LQ_GATE" || rc=2
+  fi
+  exec {fd}>&-
+  return $rc
+}
+
 # Web players type the room code before anything else (3 tries per visit).
 web_gate() {
   local want got try
@@ -1543,12 +1691,17 @@ web_gate() {
   if [[ -z $want ]]; then echo "Linux Quest isn't ready for the web yet. Ask your teacher."; sleep 5; exit 1; fi
   show_banner
   for try in 1 2 3; do
-    read -r -p "Room code (your teacher has it): " got || exit 0
+    read -r -t 180 -p "Room code (your teacher has it): " got || exit 0
     got=$(printf '%s' "$got" | tr -d '[:space:]'); got=${got,,}
-    [[ $got == "$want" ]] && return 0
-    echo "That's not the room code. Check it and try again."; sleep 3
+    gate_try "$got" "$want"
+    case $? in
+      0) return 0 ;;
+      1) echo "That's not the room code. Check it and try again."; sleep 3 ;;
+      *) echo "Too many wrong codes were typed, so new players have to wait."
+         echo "Try again in $(( GATE_WINDOW / 60 )) minutes, or ask your teacher."; sleep 5; exit 1 ;;
+    esac
   done
-  echo "Too many tries. Reload the page to try again."; sleep 5; exit 1
+  echo "That was 3 tries. Check the code with your teacher, then reload the page."; sleep 5; exit 1
 }
 
 # =============================================================================
